@@ -44,20 +44,28 @@ class EventBus:
             self._history.pop(oldest, None)
             self._seq.pop(oldest, None)
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, seed: bool = True) -> asyncio.Queue:
         """Register a reader, seeded with the current history for catch-up.
 
         Seeding + registering happen with no await between them, so on a single
         event loop no publish can slip into the gap (snapshot is atomic with
         subscription).
+
+        D-17: `seed=False` gives a listener only LIVE events. The journal
+        recorder passes False because re-writing that catch-up burst would put
+        the past into the file as if it had just happened.
         """
         reader: asyncio.Queue = asyncio.Queue()
         # ponytail: per-reader queues are unbounded — a stalled socket accumulates
         # every live event in RAM. OK for a single-operator minimal dashboard; add a
         # bounded queue with drop-oldest when multi-consumer dashboards matter.
-        for scope in self._history.values():
-            for event in scope:
-                reader.put_nowait(event)
+        # D-17 note: the journal recorder is now also a reader, so that unbounded
+        # growth applies to it too if a disk ever stalls — a bounded queue is the
+        # documented next cut, not built today (no measured need).
+        if seed:
+            for scope in self._history.values():
+                for event in scope:
+                    reader.put_nowait(event)
         self._readers.add(reader)
         return reader
 

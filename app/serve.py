@@ -51,6 +51,7 @@ from app.ingest import (
     IncidentAlert,
     enqueue_alert,
 )
+from app.journal import JOURNAL_DIR, JournalRecorder, JournalStats, seen_incident_ids
 from app.player import create_player_app
 from app.state_machine import build_graph
 from app.tracing import get_tracer
@@ -59,6 +60,35 @@ logger = logging.getLogger("nexusops.serve")
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 CHECKPOINT_DEFAULT = Path(__file__).resolve().parent.parent / "outG1.json"
+
+
+async def _seed_dedupe_from_journal(
+    redis: aioredis.Redis, journal_dir: Path, stats: JournalStats
+) -> None:
+    """D-17: re-arm the ingest dedupe set from the journal at boot.
+
+    Redis holds the hot dedupe path and normally survives a console restart,
+    but if that set is ever lost (flushed, or a fresh Redis), the journal is the
+    durable record of what we already accepted — so we add those ids back and a
+    re-delivered alert cannot re-run an incident we already handled (R-9).
+    """
+    try:
+        # ponytail: one sorted list, batched SADD. A history large enough to need
+        # real chunking is not built until the history is actually large.
+        ids = sorted(seen_incident_ids(journal_dir, stats))
+        for start in range(0, len(ids), 1000):
+            await redis.sadd(DEDUPE_KEY, *ids[start : start + 1000])
+        if ids:
+            logger.info("journal: re-armed dedupe for %d incident(s) from disk", len(ids))
+    except (aioredis.RedisError, OSError) as exc:
+        # Phase 4, F1 (edge case): this used to catch RedisError only, so a
+        # journal READ error — permissions, a missing mount, the directory
+        # being a file — escaped the lifespan and the console refused to BOOT.
+        # That inverted the feature's headline invariant (a journal problem must
+        # never take the console down). Redis is degraded-but-serving (the
+        # webhook already answers 503, NFR-6); a journal we cannot read means
+        # we start with a cold dedupe set, which is loud, not fatal.
+        logger.exception("journal: dedupe re-arm skipped (%s) — booting anyway", exc)
 
 
 class GateAwaiter:
@@ -333,12 +363,16 @@ def create_serve_app(
     fixtures: list | None = None,
     checkpoint_path: str | None = None,
     mode: str | None = None,
+    journal_dir: Path | None = None,
 ) -> FastAPI:
     """Build the serve app. `run_worker=False` + injected fakes support the
     zero-quota test suite; fixtures/checkpoint are injectable for the same
     reason (Ponytail: tests never need network or Redis state to assert shape).
     `mode` labels the runtime (smoke fakes vs real quota) for honest operator
     provenance (B1); defaults to the `NEXUSOPS_MODE` env var / "real".
+    `journal_dir` (D-17) is injectable for the same reason: a test app must
+    never write to — or replay from — the operator's real journal, or a later
+    run would see yesterday's test incident and refuse it as a duplicate.
     """
     bus = bus or EventBus()
     awaiter = awaiter or GateAwaiter()
@@ -367,9 +401,51 @@ def create_serve_app(
                     logger.critical("consume_loop died: %s", t.exception())
 
             task.add_done_callback(_log_worker_death)
+
+        # D-17 durable incident ledger. Two jobs at boot, in this order:
+        #   1. rebuild the dedupe seen-set from the journal on disk, so a restart
+        #      cannot re-run an incident we already accepted (R-9);
+        #   2. start the recorder, a second EventBus subscriber that writes one
+        #      journal line per published event.
+        journal_root = journal_dir or JOURNAL_DIR
+        a.state.journal_dir = journal_root
+        journal_stats = JournalStats()
+        a.state.journal_stats = journal_stats
+        journal_task = asyncio.create_task(
+            JournalRecorder(a.state.bus, journal_root, journal_stats).run()
+        )
+        # Phase 4, F2: keep the task reachable so /api/status can report whether
+        # the recorder is ALIVE. Counters alone lie — a dead recorder reports
+        # "0 dropped writes" forever, a perfect disguise for recording nothing.
+        a.state.journal_task = journal_task
+
+        def _log_journal_death(t: asyncio.Task) -> None:
+            # The postmortem-2026-09-23 #1 guard again: an unretrieved
+            # create_task exception leaves NO log and the journal would silently
+            # stop recording. The done-callback makes it loud the instant it dies.
+            if not t.cancelled() and t.exception() is not None:
+                logger.critical("journal recorder died: %s", t.exception())
+
+        journal_task.add_done_callback(_log_journal_death)
+        await _seed_dedupe_from_journal(redis_client, journal_root, journal_stats)
+
         try:
             yield
         finally:
+            # Phase 4, F4: cancel() only REQUESTS the stop; awaiting it means the
+            # task is verifiably finished before shutdown returns. Skipping the
+            # await hands FastAPI a still-pending task, and asyncio then tears it
+            # down under us ("Task was destroyed but it is pending").
+            journal_task.cancel()
+            try:
+                await journal_task
+            except asyncio.CancelledError:
+                pass  # expected: we are the ones who cancelled it
+            except Exception as exc:  # already dead before shutdown began
+                # The done-callback logged it the instant it died; this second
+                # mention exists so awaiting a corpse can't throw the exception
+                # back through the lifespan and turn shutdown into a crash.
+                logger.critical("journal recorder ended abnormally: %s", exc)
             if task is not None:
                 # Graceful stop (postmortem 2026-09-23, shutdown log): signal
                 # the loop FIRST so it exits cleanly at its next boundary; the
@@ -457,12 +533,23 @@ def create_serve_app(
             redis_ok = True
         except aioredis.RedisError:
             logger.exception("status: redis unreachable")
+        # D-17: the journal reports on itself. A dropped write or a skipped line
+        # is a hole in the audit trail, so it is visible here rather than
+        # discovered in an audit months later.
+        jstats: JournalStats = getattr(app.state, "journal_stats", JournalStats())
+        jtask: asyncio.Task | None = getattr(app.state, "journal_task", None)
         return {
             "redis": "ok" if redis_ok else "unreachable",
             "queue_depth": depth,
             "gates_waiting": awaiter.pending(),
             "mode": driver.mode,
             "rca_model": driver._rca_label,
+            "journal": {
+                "dir": str(getattr(app.state, "journal_dir", JOURNAL_DIR)),
+                "recorder_alive": bool(jtask and not jtask.done()),  # Phase 4, F2
+                "dropped_writes": jstats.dropped_writes,
+                "skipped_lines": jstats.skipped_lines,
+            },
         }
 
     @app.websocket("/ws")

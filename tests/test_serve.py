@@ -141,7 +141,7 @@ def test_driver_full_approve_cycle_events_and_rollback_once():
     }
 
 
-def test_rca_operator_slm_forces_stamp_and_status(monkeypatch):
+def test_rca_operator_slm_forces_stamp_and_status(monkeypatch, tmp_path):
     """T-7.11 (2026-09-28): NEXUSOPS_RCA_MODEL=slm must be honored by BOTH
     sides that read it — the consuming graph node (state_machine) and the
     honest stamp (serve._inspect). The plan + escalating events must name the
@@ -177,7 +177,7 @@ def test_rca_operator_slm_forces_stamp_and_status(monkeypatch):
     assert escalating["depth_model"] == "slm-probe", "depth model must reflect the override"
 
     # /api/status reports the choice the operator actually made.
-    with TestClient(create_serve_app(run_worker=False)) as client:
+    with TestClient(create_serve_app(run_worker=False, journal_dir=tmp_path / "journal")) as client:
         assert client.get("/api/status").json()["rca_model"] == "slm-probe"
 
 
@@ -380,8 +380,8 @@ def test_make_resume_raises_when_nothing_awaiting():
 # --- T-7.3: serve app composition + T-7.5 integration ------------------------------
 
 
-def test_serve_fixtures_api_leaks_no_ground_truth():
-    with TestClient(create_serve_app(run_worker=False)) as client:
+def test_serve_fixtures_api_leaks_no_ground_truth(tmp_path):
+    with TestClient(create_serve_app(run_worker=False, journal_dir=tmp_path / "journal")) as client:
         cats = client.get("/api/fixtures").json()
     assert cats, "catalog must not be empty"
     # D-16: the problem envelope (summary/context/status_code) rides the picker —
@@ -397,8 +397,8 @@ def test_serve_fixtures_api_leaks_no_ground_truth():
     assert cats[0]["summary"] and isinstance(cats[0]["context"], dict) and len(cats[0]["context"]) >= 1
 
 
-def test_serve_status_reports_redis_and_queue():
-    with TestClient(create_serve_app(run_worker=False)) as client:
+def test_serve_status_reports_redis_and_queue(tmp_path):
+    with TestClient(create_serve_app(run_worker=False, journal_dir=tmp_path / "journal")) as client:
         status = client.get("/api/status").json()
     assert status["redis"] == "ok"
     assert status["queue_depth"] == 0
@@ -406,11 +406,39 @@ def test_serve_status_reports_redis_and_queue():
     # T-7.11: the operator must see which model writes plans. Default is the
     # frontier (D-4); the slm override is covered by the driver-level test.
     assert status["rca_model"] == (os.environ.get("NEXUSOPS_FRONTIER_MODEL") or "frontier")
+    # Phase 4, F2: the ledger reports on itself. "recorder_alive" exists because
+    # counters alone lie — a dead recorder shows "0 dropped writes" forever, a
+    # perfect disguise for recording nothing at all.
+    assert status["journal"]["recorder_alive"] is True
+    assert status["journal"]["dropped_writes"] == 0
+    assert status["journal"]["skipped_lines"] == 0
 
 
-def test_serve_webhook_publishes_ingest_and_duplicate_is_quiet():
+def test_boot_survives_an_unreadable_journal(tmp_path, caplog):
+    """Phase 4, F1 (edge case): a journal we cannot READ must not stop the
+    console from booting — the feature's own headline invariant.
+
+    The trigger is a DIRECTORY wearing a journal file's name, so opening it
+    raises IsADirectoryError (an OSError) inside the boot replay. Before the
+    fix only RedisError was caught, and this exception escaped the lifespan:
+    the app failed to start because of a problem in a *secondary* system.
+    """
+    broken = tmp_path / "journal"
+    broken.mkdir(parents=True)
+    (broken / "2026-01-01.jsonl").mkdir()  # a directory pretending to be a log
+
+    with caplog.at_level(logging.ERROR):
+        with TestClient(create_serve_app(run_worker=False, journal_dir=broken)) as client:
+            resp = client.get("/api/status")
+
+    assert resp.status_code == 200  # booted, and serving
+    assert "dedupe re-arm skipped" in caplog.text  # loud, never silent
+    assert resp.json()["journal"]["recorder_alive"] is True
+
+
+def test_serve_webhook_publishes_ingest_and_duplicate_is_quiet(tmp_path):
     bus = EventBus()
-    with TestClient(create_serve_app(run_worker=False, bus=bus)) as client:
+    with TestClient(create_serve_app(run_worker=False, bus=bus, journal_dir=tmp_path / "journal")) as client:
         alert = {"incident_id": str(uuid.uuid4()), "occurred_at": "2026-09-23T12:00:00Z",
                  "source": "prometheus", "service": "auth", "message": "5xx spike",
                  "severity_hint": "critical", "status_code": 500,
@@ -434,12 +462,12 @@ def test_serve_webhook_publishes_ingest_and_duplicate_is_quiet():
     assert len(bus._history[alert["incident_id"]]) == 1
 
 
-def test_serve_webhook_force_bypasses_dedupe_for_console_rehearsal():
+def test_serve_webhook_force_bypasses_dedupe_for_console_rehearsal(tmp_path):
     """D:11 console rehearsal path (postmortem 2026-09-23): `force=1` must
     re-enqueue a fixture id the seen-set already knows, so "fire again" works
     in one session. The default (no force) stays dedupe-by-default (FR-1)."""
     bus = EventBus()
-    with TestClient(create_serve_app(run_worker=False, bus=bus)) as client:
+    with TestClient(create_serve_app(run_worker=False, bus=bus, journal_dir=tmp_path / "journal")) as client:
         alert = {"incident_id": "c-01", "occurred_at": "2026-09-23T12:00:00Z",
                  "source": "prometheus", "service": "db", "message": "pool exhausted",
                  "severity_hint": "critical"}
@@ -455,7 +483,7 @@ def test_serve_webhook_force_bypasses_dedupe_for_console_rehearsal():
     assert bus._history[alert["incident_id"]][1]["type"] == "ingest"
 
 
-def test_full_live_cycle_via_worker_and_ws_human_approve():
+def test_full_live_cycle_via_worker_and_ws_human_approve(tmp_path):
     """The complete demo promise: webhook -> real pipeline -> live stages on the
     socket -> human approve -> rollback -> done; second decision refused."""
     log: list = []
@@ -471,10 +499,16 @@ def test_full_live_cycle_via_worker_and_ws_human_approve():
                            rca=smoke_rca, rollback_tool=fake_rollback)
 
     fixture = _fixture("approve")
-    with TestClient(create_serve_app(run_worker=True, make_graph=make_graph)) as client:
+    with TestClient(
+        create_serve_app(run_worker=True, make_graph=make_graph, journal_dir=tmp_path / "journal")
+    ) as client:
         with client.websocket_connect("/ws") as ws:
             resp = client.post("/webhook/incident", json=fixture.alert)
             assert resp.status_code == 202
+            # Say so here, not as a mystery socket timeout later: a pre-seeded
+            # dedupe set (postmortem 2026-10-06) turns this into a quiet
+            # duplicate, the worker never runs, and no stage event ever arrives.
+            assert resp.json()["duplicate"] is False
 
             kinds = []
             while "gate_open" not in kinds and len(kinds) < 8:

@@ -272,7 +272,7 @@ Same live report, three UI gaps: *(1) "not enough details of the problem we are 
 **Decision 3 — closure plan, in leverage order.** Each item becomes its own spec + task file when a real tenant is named; none execute against a user base until then (read-only posture unchanged).
 
 1. **Process supervision + watchdog** (launchd/systemd + `/api/status` probe restart) — kills the unmonitored-downtime class; ~30 min of work.
-2. **Durable incident ledger** (future **D-17**) — fixes restart durability *and* dedupe persistence *and* becomes the eval dataset of the observe→improve loop: one build, three wins.
+2. **Durable incident ledger** (**D-17**, approved 2026-10-06, T-8.2 in progress) — fixes restart durability *and* dedupe persistence *and* becomes the eval dataset of the observe→improve loop: one build, three wins. Shape: append-only JSONL event journal (`data/journal/YYYY-MM-DD.jsonl`), written by one new `EventBus` subscriber; Redis stays the runtime hot path, boot replay rebuilds the dedupe seen-set.
 3. **Auth on console + API** — mandatory before any real user or real data, even read-only.
 4. **CI on GitHub Actions** — pytest + `tsc -b` + Vite build + smoke benchmark gate on every merge; turns "104 tests" from a claim into a guardrail.
 5. **Stand up the OTLP sink or rip it out** — a dead collector is a lie in the telemetry; restores real MTTD.
@@ -301,6 +301,44 @@ Same live report, three UI gaps: *(1) "not enough details of the problem we are 
 **Cost:** one new external toolchain — Docker Desktop (verified 29.7.2 / Compose v5.4.0 on this Mac, 2026-10-02). Zero pip/npm additions (guard is stdlib-only; Compose `init: true` ships tini).
 
 **Verified live 2026-10-02 (acceptance):** full suite **109 passed** (104 baseline + 4 guard + 1 import regression). Image rebuilt; console `Up (healthy)`, `/api/status` in real mode through the published port; `/film` degrades to the honest "No recorded checkpoint" stub (the film player only mounts when a checkpoint exists; unwritten piece of the API responding "Not Found" is *correct honesty*, not a gap); `.env` absent from image layers (`docker history`). **Live crash proof:** killed the in-container console process (kill -9 — the machine-restart class, pid derived from the container's own `/proc`), guard logged `console exited with code -9 — mirroring and exiting`, the restart policy rebuilt the box (`RestartCount` 0→1), and a fresh guard had a healthy console serving <2 s later. Two live-caught contract bugs fixed and pinned (guard child spawns `python -m <module>`; `app.player`'s module-level app degrades to `_no_recording_app()` when no checkpoint exists — imports must not do I/O on may-not-exist files). Demo semantics recorded in the feature ledger: `docker compose kill`/`docker stop` are operator-stop events that `unless-stopped` rightly honors — crash demos must kill an in-container process, not the container.
+
+### D-17 Durable incident ledger — append-only JSONL event journal (2026-10-06, user-approved; number reserved by the D-18 closure plan)
+
+*(This decision's number was reserved back in the D-18 audit as "future D-17" and is recorded here out of date order — it was decided after D-19.)*
+
+**Problem:** R-9 — the console's working set lives in memory + Redis and is flushed at startup, so a restart re-delivers alerts and can re-open decided gates. The D-18 scorecard's *State survives restart ✗*. And D-19 made this urgent rather than cosmetic: supervision now restarts the console **by design**, so a system that forgets on a schedule is worse than one that only forgot when a human was around to notice. *Supervision without persistence is automated amnesia.*
+
+**Socratic Phase 1 — what shape, and at what granularity:**
+
+| Storage | Verdict |
+|---|---|
+| **Append-only JSONL** (`data/journal/YYYY-MM-DD.jsonl`, one event per line) | **approved** — human-inspectable by construction (a portfolio reviewer can `cat` it), crash-tolerant by construction (a torn final line costs one record; every earlier line stays readable), O(1) appends, stdlib only |
+| One big JSON document | rejected — adding an event means rewriting the whole file; a crash mid-rewrite leaves an unparseable file and the damage is *everything*, not one line |
+| SQLite | rejected *for now* — the right answer when we need indexed cross-incident queries at scale; wrong answer while the requirement is "a human can read it". JSONL exports into it cleanly whenever that day comes |
+| Redis-only (extend what exists) | rejected — Redis is RAM-resident and dies with the box; that is precisely the failure being closed. Not human-inspectable either |
+
+| Granularity | Verdict |
+|---|---|
+| **One line per state change (event log)** | **approved** — appends only, never rewrites (crash-safety at every level); preserves the decision *sequence*, which is the part the observe→improve dataset actually needs |
+| One line per incident, rewritten in place | rejected — rewriting reintroduces the torn-file failure at the record level and loses intra-incident history |
+| One line per completed incident | rejected — throws away the process; the dataset would contain outcomes with no reasoning |
+
+**The hook that made this cheap (discovery, not design):** `app/bus.py`'s `EventBus` is already fan-out (`_readers: set[asyncio.Queue]`) and already publishes **every** lifecycle transition with a per-incident monotonic `seq` — 15 event types today (`ingest`, `classify`, `classified`, `escalating`, `plan`, `rca`, `tool_call`, `evidence`, `gate_open`, `manual_review`, `manual_review_reason`, `decision`, `rollback`, `rollback_result`, `error`). The journal is therefore **one new subscriber** (`subscribe(seed=False)` so the WebSocket's catch-up burst isn't journaled as live events). **No change to the graph, the worker, or any pipeline stage.**
+
+**The one real trade-off, decided deliberately — write failure must not kill the console.** If a journal write fails (disk full, permissions), failing loudly would mean *an incident tool goes down during an incident*; swallowing it would be a silent hole in the audit trail (forbidden by AGENTS.md §3). Decision: catch, `logger.exception`, count, expose `dropped_writes` in `/api/status`, **never propagate**. Availability of the tool > completeness of its log, and the gap is made visible rather than hidden. Same reasoning as `serve.py`'s containment of per-incident failures — the console keeps serving; the accounting keeps score.
+
+**Scope boundary — what "durable" honestly means here:** append + `flush()` per line, **no fsync**. We guarantee survival of *process and container death* (the R-9 class: crash, wedge, host reboot). We do **not** claim survival of power loss / kernel panic — fsync-per-line costs milliseconds per event and buys a threat model this deployment doesn't have. Stated so nobody later reads "durable" and assumes more than we promise.
+
+**Three wins, one build:** restart durability (history survives) + dedupe persistence (a handled incident cannot re-run after a restart, closing R-9's second half) + the eval dataset for the observe→improve loop. Spec + acceptance in `specs/features/durable-ledger/`.
+
+**Phase 4 addendum (2026-10-06, adversarial review) — the limitations this decision deliberately carries:**
+
+1. **Synchronous disk I/O on the event loop.** `append()` runs `fh.write()` on the loop thread, so a *stalling* write (network-attached storage, kernel stall) would block **everything**: requests, the WebSocket, the worker. Accepted because local-disk writes are microseconds and a *full* disk fails fast with `ENOSPC` (counted, not hung on) — the threat model is local Docker-layer storage. Rejected for now: a single writer thread + queue, which fixes stalls but introduces ordering/ownership problems with zero measured need. **Revisit before any move to network-attached storage.**
+2. **Replay is O(all history) per boot** and reads every day-file; bounded today by daily rotation + demo-scale volume, revisited when retention policy is written.
+3. **Multi-process writers are out of scope** (D-19 runs exactly one console); two writers appending to the same file is a guarantee we do not make.
+4. Boot replay **cannot itself be trusted** — if the journal is unreadable, boot continues with a cold dedupe set and a loud log (Phase 4 F1); the journal is the truth *for what it contains*, not proof that it contains everything.
+
+Full findings table + revert-and-bite proof: `specs/features/durable-ledger/tasks.md` § Phase 4.
 
 ## 2. System Architecture
 
@@ -400,7 +438,7 @@ Same live report, three UI gaps: *(1) "not enough details of the problem we are 
 - **R-6 (D-18):** no authz on the console or API beyond NG-3's single shared key — anyone on the network can read incidents and operate the gate (press approve → trigger a real rollback tag via D-10). Mitigation: closure item 3 — mandatory before any real user or real data, even read-only.
 - **R-7 (D-18):** zero CI — the 104-test suite is a claim, not a gate; a breaking change can reach `main` unmeasured; CFR/lead-time are unmeasurable (DORA-4). Mitigation: closure item 4 — GitHub Actions running pytest + `tsc -b` + Vite build + smoke benchmark on every merge.
 - **R-8 (D-18):** dead telemetry sink — OTLP retry noise against a down collector (D-7) is the only signal, so MTTD is log-diving, not alarms. Mitigation: closure item 5 — stand the collector up (Jaeger stack exists, `scripts/start-jaeger.sh`) or strip the exporter so silence is truthful.
-- **R-9 (D-18):** served console's queue + seen-set are flushed at startup — a restart can re-deliver an alert and re-open a previously-decided gate (D-2's "dedupe survives restarts" holds for the ingest layer, not the console's own working set). Mitigation: closure item 2 — durable incident ledger (future D-17) + persistent dedupe.
+- **R-9 (D-18):** served console's queue + seen-set are flushed at startup — a restart can re-deliver an alert and re-open a previously-decided gate (D-2's "dedupe survives restarts" holds for the ingest layer, not the console's own working set). Mitigation: **D-17 durable incident ledger** (approved 2026-10-06, T-8.2 in progress) — append-only JSONL journal + boot replay rebuilding the dedupe seen-set; verification pending the live restart-durability proof.
 - **R-10 (D-18):** free-tier quotas are a runtime dependency (SLM ~500 req/day with 503 bursts; frontier ~20 req/day, hard 429 cap) — acceptable for rehearsal by design (D-6/D-9/D-14 honest degrade), not for a production SLA. Mitigation: closure item 6 — SLOs with a quota-fallback budget once real data flows; funded tiers if a tenant signs.
 
 ## 8. Where Per-Feature Detail Lives

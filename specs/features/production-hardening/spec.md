@@ -12,7 +12,7 @@ System context: `specs/requirements.md` NFR-6 (Redis must be up); `specs/design.
 - Guard behavior pinned by pytest against a fake console (crash / clean stop / wedge / SIGTERM-ignoring child).
 
 ## Out of scope (recorded)
-- Durable incident ledger (future D-17), auth, CI, telemetry sink, SLOs — closure items 2–6, each its own task under this feature or a later spec.
+- Durable incident ledger — **approved as D-17 and in progress as T-8.2**; tracked on its own pages (`features/durable-ledger/`), auth, CI, telemetry sink, SLOs — closure items 3–6, each its own task under this feature or a later spec.
 - Publishing the image to a registry; multi-machine deployment; systemd production unit (the guard is the portable pattern; the unit file is a later deployment artifact).
 - Changing the bare-metal dev loop (benchmark/seed/console on localhost): containers are the deployment artifact; the local stack stays as-is.
 

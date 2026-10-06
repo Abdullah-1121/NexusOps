@@ -23,3 +23,6 @@ golden_report.json
 
 # Browser-tool session artifacts (page snapshots, console logs)
 .playwright-mcp/
+
+# D-17 durable incident ledger — runtime data, never committed
+data/
