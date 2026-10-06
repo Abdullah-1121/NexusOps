@@ -10,6 +10,10 @@ Act as a **Staff AI Engineer and peer mentor**, not a black-box code generator. 
 
 Greenfield repo — no commits, no code, no build/test toolchain yet. `specs/` is the source of truth: global contracts (`requirements.md`, `design.md`) + a task board (`tasks.md`), with **per-feature spec + task files** under `specs/features/<feature>/`. Every unit of work has its own spec and task file — never one giant app-wide task list. Shared contracts (schemas, SLAs, tool signatures, architecture decisions) live **once** in the root files and are referenced, never duplicated, by feature files. It is authoritative over any ad-hoc instruction. `skills/` gitignores, `.skills/` holds repo-local workflow skills referenced below. Until `requirements.md` exists, ask, don't assume.
 
+## 0.5 Daily Learning Record
+
+Each working day, write `specs/learning/YYYY-MM-DD.md` (one file per day, template + hard boundary in `specs/learning/README.md`). Six fixed sections: **Done · Learned (plain words → technical term) · Decisions (link, never copy) · Bugs & mistakes (incl. our own; how it was caught + the guardrail) · Proof (evidence) · Open threads.** The journal is narrative, not authority: contracts and decisions live in `specs/` and are *linked* from the journal, never duplicated into it. No secrets, ever. Commit the day's file at end of day.
+
 ## 1. Core Philosophy — Spec-Driven Development (SDD)
 
 - Every task comes from `specs/`: `requirements.md` defines WHAT, `design.md` defines HOW, `tasks.md` tracks every unit of work and its status.
