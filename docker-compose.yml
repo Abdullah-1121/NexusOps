@@ -35,6 +35,11 @@ services:
     environment:
       # The compose service name IS the hostname on the compose network.
       NEXUSOPS_REDIS_URL: redis://redis:6379/0
+      # D-17's deferred "mount a volume here", landed 2026-10-07 for the live
+      # observe→improve demo: the journal must be readable from the HOST (the
+      # report script runs on the Mac, not in the box). A real deployment would
+      # use a named volume; a bind mount makes the JSONL inspectable/EVA-able.
+      NEXUSOPS_JOURNAL_DIR: /data/journal
       # Point OTLP at the host: inside the box, "localhost:4318" is the box
       # itself (guaranteed dead -> shutdown-flush hang risk). host.docker.internal
       # reaches the Mac's own network, so when Jaeger comes up (T-8.5) container
@@ -43,6 +48,11 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://host.docker.internal:4318
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    volumes:
+      # Bind-mounted so the host can read (and eval) the incident journal.
+      # data/ is gitignored; the dir must be world-writable because the box
+      # runs as appuser (uid 10001) while the host dir is owned by the Mac user.
+      - ./data/journal:/data/journal
     depends_on:
       redis:
         condition: service_healthy   # start the console only once the notepad is awake

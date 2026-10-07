@@ -14,7 +14,7 @@ Phase gates per AGENTS.md: 1 socratic-architect → 2 ponytail → 3 implementat
 2. **Granularity:** one line per state change (event log). Rejected: one line per incident rewritten in place (rewriting breaks the append-only crash-safety property and loses intra-incident history), one line per completed incident (throws away the decision sequence — the part the dataset needs).
 3. **Write-failure policy:** never crash the console; log loudly, count, expose the counter. Availability of an incident tool > completeness of its audit trail — but the gap must be *visible*, never silent.
 4. **Dedupe:** Redis stays the hot path, the journal is the truth; boot replay rebuilds the seen-set.
-5. **Hook:** one new `EventBus` subscriber (`seed=False`); no changes to graph/worker/pipeline stages. Discovery: the bus already publishes all 15 lifecycle event types with a per-incident monotonic `seq`.
+5. **Hook:** one new `EventBus` subscriber (`seed=False`); no changes to graph/worker/pipeline stages. Discovery: the bus already publishes every lifecycle event type with a per-incident monotonic `seq`. **Post-hoc audit 2026-10-07: the actual vocabulary is 11 types, not the 15 first written** (`ingest, classified, manual_review, escalating, tool_call, plan, gate_open, rollback, done, decision, error` — `done` was missing from the old list; `classify`/`rca` are node names; `evidence`/`rollback_result`/`manual_review_reason` are payload keys). Correction recorded in `spec.md` and `design.md`.
 
 ## Sub-steps (Phase 3 checklist)
 
@@ -73,9 +73,17 @@ Contract applied per AGENTS.md §3 Phase 4 (edge cases · race conditions · mem
 
 **Phase 4 evidence:** `tests/test_journal.py` 9 passed · `tests/test_serve.py` 15 passed · **full suite 119 passed in 9.84 s** (117 → 119: +F1 boot test, +F3 construction-subscription test; F2 folded into the status test).
 
-## Phase 5 gate
+## Phase 5 gate — WAIVED BY USER 2026-10-07 (recorded as a waiver, **not** as a pass)
 
-**OPEN — pending teach-back.** Not to be closed until the developer answers the disk-full scenario: *a disk fills up mid-incident — what does the console do, what does `/api/status` show, and what does it deliberately NOT do?*
+Outcome at waiver: **1 of 3 answered correctly.**
+
+- **Q3** (flush vs fsync — durability scope) — **correct**: `flush` hands the pages to the OS, `fsync` writes them to physical media, and we deliberately claim no power-cut / physical-disaster protection.
+- **Q1** (disk fills mid-incident — name the two places to spot the loss + does the console die) — **unanswered after the re-teach.** The original answer inverted the feature's invariant: *"the console will fail loudly"* and *"we don't want to miss any events"*. Re-taught with live evidence (`append()` does not raise; `dropped_writes` went 0→1; the **log** is the loud part). The correct answer remains open: **the console does not die** — the loss is visible only in the log and in `/api/status.journal.dropped_writes`, and the design *does* accept losing the events, provided the gap is counted.
+- **Q2** (why `bus.subscribe()` runs at construction instead of on the first line of `run()`) — **unanswered.**
+
+Waived on the developer's explicit request to prioritize AI-engineering depth over process depth (precedent on the board: feature 4, *"Phase 5 skipped-by-user, recorded"*). **Both unanswered questions stay on this page as open artifacts** — they are the cheapest possible audit of whether D-17 was understood or merely generated, and they should be answered before anyone claims this design was reasoned about.
+
+Remaining before T-8.2 can close: the **live crash-restart demo** (R-9 evidence — real incident → `cat` the journal → kill the in-container console → journal intact, `dropped_writes: 0`, re-delivered incident deduped). Needs the D-19 stack. **Enabler landed 2026-10-07:** compose bind-mounts `./data/journal:/data/journal` + sets `NEXUSOPS_JOURNAL_DIR=/data/journal` (D-17's deferred volume — the host must be able to READ the journal for the observe→improve report; `data/` is gitignored and must be world-writable for the container's appuser).
 
 ## Context7 stamps
 

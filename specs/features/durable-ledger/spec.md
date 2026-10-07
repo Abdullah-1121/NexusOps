@@ -16,7 +16,7 @@ D-19 made unattended restarts routine: the console is now restarted automaticall
 
 ## Hook point — why this is nearly free (the discovery that shaped the design)
 
-`app/bus.py` `EventBus` is already **fan-out** (`_readers: set[asyncio.Queue]`) and already publishes **every** lifecycle transition with a per-incident monotonic `seq` (15 event types today: `ingest`, `classify`, `classified`, `escalating`, `plan`, `rca`, `tool_call`, `evidence`, `gate_open`, `manual_review`, `manual_review_reason`, `decision`, `rollback`, `rollback_result`, `error`).
+`app/bus.py` `EventBus` is already **fan-out** (`_readers: set[asyncio.Queue]`) and already publishes **every** lifecycle transition with a per-incident monotonic `seq` (**11 verified event types, audit 2026-10-07 by reading every `publish(...)` call site**: `ingest`, `classified`, `manual_review`, `escalating`, `tool_call`, `plan`, `gate_open`, `rollback`, `done`, `decision`, `error`). Earlier drafts claimed 15 — **corrected**: `classify`/`rca` are graph *node* names, and `evidence`, `rollback_result`, `manual_review_reason` are *payload keys* on `tool_call`/`rollback`/`done`, never event types; `done` was missing from the old list.
 
 So the journal is **one new subscriber**: `bus.subscribe(seed=False)` → validate → append one line. **Zero changes to the graph, the worker, or the pipeline stages.** One small bus change is required (a `seed: bool = True` parameter) so the recorder doesn't journal the WebSocket's catch-up burst as if it were live.
 

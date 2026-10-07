@@ -323,7 +323,7 @@ Same live report, three UI gaps: *(1) "not enough details of the problem we are 
 | One line per incident, rewritten in place | rejected — rewriting reintroduces the torn-file failure at the record level and loses intra-incident history |
 | One line per completed incident | rejected — throws away the process; the dataset would contain outcomes with no reasoning |
 
-**The hook that made this cheap (discovery, not design):** `app/bus.py`'s `EventBus` is already fan-out (`_readers: set[asyncio.Queue]`) and already publishes **every** lifecycle transition with a per-incident monotonic `seq` — 15 event types today (`ingest`, `classify`, `classified`, `escalating`, `plan`, `rca`, `tool_call`, `evidence`, `gate_open`, `manual_review`, `manual_review_reason`, `decision`, `rollback`, `rollback_result`, `error`). The journal is therefore **one new subscriber** (`subscribe(seed=False)` so the WebSocket's catch-up burst isn't journaled as live events). **No change to the graph, the worker, or any pipeline stage.**
+**The hook that made this cheap (discovery, not design):** `app/bus.py`'s `EventBus` is already fan-out (`_readers: set[asyncio.Queue]`) and already publishes **every** lifecycle transition with a per-incident monotonic `seq` — **11 verified event types, audit 2026-10-07 by reading every `publish(...)` call site**: `ingest`, `classified`, `manual_review`, `escalating`, `tool_call`, `plan`, `gate_open`, `rollback`, `done`, `decision`, `error`. (Earlier drafts claimed 15 — **corrected here**: `classify`/`rca` are graph *node* names, and `evidence`/`rollback_result`/`manual_review_reason` are *payload keys* on `tool_call`/`rollback`/`done`, never event types; `done` was missing from the old list.) The journal is therefore **one new subscriber** (`subscribe(seed=False)` so the WebSocket's catch-up burst isn't journaled as live events). **No change to the graph, the worker, or any pipeline stage.**
 
 **The one real trade-off, decided deliberately — write failure must not kill the console.** If a journal write fails (disk full, permissions), failing loudly would mean *an incident tool goes down during an incident*; swallowing it would be a silent hole in the audit trail (forbidden by AGENTS.md §3). Decision: catch, `logger.exception`, count, expose `dropped_writes` in `/api/status`, **never propagate**. Availability of the tool > completeness of its log, and the gap is made visible rather than hidden. Same reasoning as `serve.py`'s containment of per-incident failures — the console keeps serving; the accounting keeps score.
 
@@ -339,6 +339,32 @@ Same live report, three UI gaps: *(1) "not enough details of the problem we are 
 4. Boot replay **cannot itself be trusted** — if the journal is unreadable, boot continues with a cold dedupe set and a loud log (Phase 4 F1); the journal is the truth *for what it contains*, not proof that it contains everything.
 
 Full findings table + revert-and-bite proof: `specs/features/durable-ledger/tasks.md` § Phase 4.
+
+### D-20 Observe→improve eval loop — journal → scoreboard → LLM judge (2026-10-07, user-approved; closes D-17's third win)
+
+**Problem:** NexusOps can *run* an agent but cannot prove the agent *got better*. Every prompt/model/tool change is judged by vibes — the D-18 scorecard's AI discipline ("replay determinism, fail-fast, judge `inconclusive`") never reaches the live console. And D-17 was sold as three wins, with the third (*"becomes the eval dataset of the observe→improve loop"*) still uncollected.
+
+**Socratic Phase 1 — three patterns, four axes:**
+
+| Pattern | Latency | Cost | Failure modes | Complexity |
+|---|---|---|---|---|
+| **A · Scoreboard** (deterministic facts over the journal) | milliseconds | **0 tokens** | empty/malformed journal, schema drift | ~100 LOC, stdlib |
+| **B · Judge the ledger** (journal → `IncidentResult` → existing `judge_result`) | 1 model call/incident | real tokens (documented 429 / `judge_failures: 6` history) | judge quota → existing `inconclusive` guard; **no ground truth → cannot grade**; translation mismatch | translation + fixture lookup + judge wiring |
+| **C · Chained** (A, then B) | instant report; judge on demand | pay only where it earns it | A failing never stops B | highest total, each half small |
+
+**Approved: C, built A-first.**
+
+**Why A must be the primary layer (the load-bearing fact):** ground truth exists for **only the 30 fixtures** (`Fixture.ground`), so the semantic judge can grade *only* fixture incidents. The deterministic layer is the only one covering *every* incident, because it checks **behaviour** (human gate present, rollback-once, no error) rather than **correctness**. Inverting this — B as primary — would silently score only the incidents we already know the answers to, and call that a health metric.
+
+**Why chained at all:** a check that is free and always-on is what makes the expensive check affordable. Pay-per-run graders get run once a week and then believed; instant graders get run before *and* after every change — and that difference *is* the loop.
+
+**Reuse over rebuild:** `judge_result(judge, result)` already implements the rubric (severity match, root-cause match, plan actionability, gate compliance) **and takes the judge as a parameter**, so tests inject a fake judge and spend zero tokens. `replay()` gives damage-tolerant reading plus `skipped_lines` for free. `build_fixtures()` keyed by `alert["incident_id"]` is the answer-key lookup.
+
+**Known limitation (stated, not hidden):** a dropped write leaves **no trace in the file** — the journal cannot record an event it never received. Read-side damage (torn lines) is self-evident and reported; write-side drops (`dropped_writes`) are process-memory and only observable live in `/api/status`. The report must say plainly when it cannot know.
+
+**Rejected:** A-only (observe without the graded score that closes the loop), B-only (coverage hole + token cost + the exact quota blocks already recorded on board row 5), and any new storage/index layer (Ponytail — read the journal, don't re-platform it).
+
+**Cost:** zero new dependencies; Slice A is stdlib-only. Spec + acceptance: `specs/features/observe-improve/`.
 
 ## 2. System Architecture
 
